@@ -1,4 +1,4 @@
-Sitemap: https://your-website-url.github.io/sitemap.xml
-
 User-agent: *
-Disallow:
+Allow: /
+
+Sitemap: https://zefous.github.io/EMS-Reporter/sitemap.xml
