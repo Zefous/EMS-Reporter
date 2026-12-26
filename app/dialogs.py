@@ -615,10 +615,12 @@ class EditFieldDialog(QDialog):
         link_layout = QVBoxLayout(self.cloud_link_container)
         link_layout.setContentsMargins(0, 0, 0, 0)
         link_layout.setSpacing(4)
-        link_lbl = QLabel("Ссылка на облачное хранилище (Google Диск, Imgur и др., необязательно):")
+        link_lbl = QLabel("Ссылка на облачное хранилище (Google Диск, Яндекс Диск, Imgur и др., необязательно):")
         link_lbl.setStyleSheet("font-weight: 600; color: #cbd5e1;")
         self.cloud_link_edit = QLineEdit()
-        self.cloud_link_edit.setPlaceholderText("https://drive.google.com/drive/folders/... или https://imgur.com/...")
+        self.cloud_link_edit.setPlaceholderText(
+            "https://drive.google.com/drive/folders/... или https://disk.yandex.ru/d/... или https://imgur.com/..."
+        )
         link_hint = QLabel("Используется при формировании отчёта (не отображается на главном экране)")
         link_hint.setStyleSheet("font-size: 11px; color: #64748b;")
         link_layout.addWidget(link_lbl)

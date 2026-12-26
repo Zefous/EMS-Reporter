@@ -2,31 +2,27 @@
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes
-import hashlib
 import json
 import mimetypes
-import os
 import sys
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from app.cloud_common import (
+    TOKEN_ENTROPY,
+    SyncPlan,
+    TokenProtectionError,
+    compute_md5,
+    get_app_data_dir,
+    plan_sync,
+    protect_data,
+    unprotect_data,
+    unprotect_token,
+)
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 REPORT_FOLDER_PROP_KEY = "ems_reporter_type"
 REPORT_FOLDER_PROP_VAL = "report_folder"
-
-
-def get_app_data_dir() -> Path:
-    """Return local user data directory for storing encrypted Google Drive tokens."""
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        d = Path(base) / "EMS_Reporter"
-    else:
-        d = Path.home() / ".local" / "share" / "EMS_Reporter"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
 
 
 def get_token_path() -> Path:
@@ -56,140 +52,14 @@ def find_client_secrets(custom_path: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-# --- Windows DPAPI encryption helpers ---
-
-class _DATA_BLOB(ctypes.Structure):
-    _fields_ = [
-        ("cbData", ctypes.wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_char)),
-    ]
-
-
-def protect_data(raw: bytes) -> bytes:
-    """Encrypt bytes using Windows DPAPI (CryptProtectData). Falls back to raw on non-Windows."""
-    if sys.platform != "win32" or not raw:
-        return raw
-    try:
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
-        buf = ctypes.create_string_buffer(raw, len(raw))
-        blob_in = _DATA_BLOB(len(raw), buf)
-        blob_out = _DATA_BLOB()
-        if crypt32.CryptProtectData(
-            ctypes.byref(blob_in),
-            "EMS_Reporter_GDrive_Token",
-            None,
-            None,
-            None,
-            0,
-            ctypes.byref(blob_out),
-        ):
-            try:
-                return ctypes.string_at(blob_out.pbData, blob_out.cbData)
-            finally:
-                kernel32.LocalFree(blob_out.pbData)
-    except Exception:
-        pass
-    return raw
-
-
-def unprotect_data(enc: bytes) -> bytes:
-    """Decrypt bytes using Windows DPAPI (CryptUnprotectData). Falls back to raw on non-Windows."""
-    if sys.platform != "win32" or not enc:
-        return enc
-    try:
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
-        buf = ctypes.create_string_buffer(enc, len(enc))
-        blob_in = _DATA_BLOB(len(enc), buf)
-        blob_out = _DATA_BLOB()
-        if crypt32.CryptUnprotectData(
-            ctypes.byref(blob_in),
-            None,
-            None,
-            None,
-            None,
-            0,
-            ctypes.byref(blob_out),
-        ):
-            try:
-                return ctypes.string_at(blob_out.pbData, blob_out.cbData)
-            finally:
-                kernel32.LocalFree(blob_out.pbData)
-    except Exception:
-        pass
-    return enc
-
-
-def compute_md5(file_path: Path) -> str:
-    """Compute MD5 hex digest of a local file."""
-    h = hashlib.md5()
-    with open(file_path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-@dataclass
-class SyncPlan:
-    """Result of comparing local image files against remote Google Drive folder contents."""
-    to_upload: List[Path] = field(default_factory=list)
-    already_synced: List[Path] = field(default_factory=list)
-    orphaned_remote: List[Dict[str, Any]] = field(default_factory=list)
-
-
-def plan_sync(local_files: List[Path], remote_files: List[Dict[str, Any]]) -> SyncPlan:
-    """Compare local files with remote files by name + md5Checksum (or size).
-
-    - Files already present in remote with matching md5 (or size if md5 missing) are skipped.
-    - New or modified local files are scheduled for upload.
-    - Remote files whose names no longer exist locally are marked as orphaned_remote.
-    """
-    plan = SyncPlan()
-    remote_by_name: Dict[str, List[Dict[str, Any]]] = {}
-    for rf in remote_files:
-        name = rf.get("name", "")
-        remote_by_name.setdefault(name, []).append(rf)
-
-    local_names = {p.name for p in local_files}
-
-    for lp in local_files:
-        candidates = remote_by_name.get(lp.name, [])
-        if not candidates:
-            plan.to_upload.append(lp)
-            continue
-
-        local_md5 = compute_md5(lp)
-        local_size = str(lp.stat().st_size)
-        matched = False
-        for rf in candidates:
-            r_md5 = rf.get("md5Checksum")
-            r_size = str(rf.get("size", ""))
-            if r_md5 and r_md5 == local_md5:
-                matched = True
-                break
-            if not r_md5 and r_size == local_size:
-                matched = True
-                break
-
-        if matched:
-            plan.already_synced.append(lp)
-        else:
-            plan.to_upload.append(lp)
-
-    for rf in remote_files:
-        if rf.get("name", "") not in local_names:
-            plan.orphaned_remote.append(rf)
-
-    return plan
-
-
 def _escape_query_val(val: str) -> str:
     return val.replace("\\", "\\\\").replace("'", "\\'")
 
 
 class GoogleDriveClient:
     """Wrapper around Google Drive API v3 for EMS Reporter."""
+
+    provider_name = "Google Диск"
 
     def __init__(self, service: Any = None, token_path: Optional[Path] = None):
         self._service = service
@@ -209,7 +79,7 @@ class GoogleDriveClient:
 
         try:
             raw_bytes = self.token_path.read_bytes()
-            decrypted = unprotect_data(raw_bytes)
+            decrypted = unprotect_token(raw_bytes)
             info = json.loads(decrypted.decode("utf-8"))
             creds = Credentials.from_authorized_user_info(info, SCOPES)
         except Exception:
@@ -230,7 +100,10 @@ class GoogleDriveClient:
     def _save_credentials(self, creds) -> None:
         self.token_path.parent.mkdir(parents=True, exist_ok=True)
         raw = creds.to_json().encode("utf-8")
-        self.token_path.write_bytes(protect_data(raw))
+        self.token_path.write_bytes(protect_data(raw, TOKEN_ENTROPY))
+
+    def format_error(self, exc: Exception) -> str:
+        return format_gdrive_error(exc)
 
     def is_authenticated(self) -> bool:
         if self._service is not None:
@@ -473,6 +346,11 @@ def format_gdrive_error(exc: Exception) -> str:
     msg = str(exc)
     lower = msg.lower()
 
+    if isinstance(exc, TokenProtectionError) or "dpapi" in lower:
+        return (
+            "Не удалось безопасно зашифровать или расшифровать токен Google с помощью Windows DPAPI.\n"
+            "Вход не выполнен. Попробуйте перезапустить программу и войти заново."
+        )
     if "storagequotaexceeded" in lower or "quota exceeded" in lower:
         return (
             "На вашем Google Диске закончилось свободное место.\n"

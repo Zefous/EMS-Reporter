@@ -6,7 +6,7 @@ import os
 from enum import Enum
 from pathlib import Path
 from typing import List, Optional, Union
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 
 class FieldType(str, Enum):
@@ -242,7 +242,11 @@ class ReporterConfig(BaseModel):
     player_name: str = Field(default="", description="Name of player (e.g. John Doe)")
     player_static: str = Field(default="", description="Static ID / passport (e.g. 12345)")
     auto_refresh_seconds: int = Field(default=5, ge=0, description="Auto folder scan interval (0 = off)")
-    auto_bind_gdrive_links: bool = Field(default=True, description="Automatically bind Google Drive folder links to fields after upload")
+    auto_bind_cloud_links: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("auto_bind_cloud_links", "auto_bind_gdrive_links"),
+        description="Automatically bind cloud folder links (Google Drive / Yandex Disk) to fields after upload",
+    )
     active_tab_id: Optional[str] = Field(default=None, description="Last selected tab ID")
     tabs: List[DepartmentTab] = Field(default_factory=list, description="List of configured tabs")
 
@@ -275,6 +279,7 @@ class ReporterConfig(BaseModel):
                 player_name="",
                 player_static="",
                 auto_refresh_seconds=self.auto_refresh_seconds,
+                auto_bind_cloud_links=self.auto_bind_cloud_links,
                 active_tab_id=exported_tabs[0].id if exported_tabs else None,
                 tabs=exported_tabs
             )
@@ -285,6 +290,7 @@ class ReporterConfig(BaseModel):
                 player_name=self.player_name,
                 player_static=self.player_static,
                 auto_refresh_seconds=self.auto_refresh_seconds,
+                auto_bind_cloud_links=self.auto_bind_cloud_links,
                 active_tab_id=self.active_tab_id,
                 tabs=copied_tabs
             )

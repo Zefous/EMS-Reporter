@@ -36,7 +36,8 @@ from app.report_dialog import ReportPreviewDialog
 from app.about_dialog import AboutDialog
 from app.help_dialog import HelpDialog
 from app.export_import_dialogs import ExportDialog, ImportOptionsDialog
-from app.gdrive_dialog import GoogleDriveUploadDialog
+from app.cloud_dialog import CloudUploadDialog
+from app.cloud_common import PROVIDER_GDRIVE, PROVIDER_LABELS, PROVIDER_YADISK
 from app.updater import CheckUpdateThread, is_newer_version
 from app.update_dialog import UpdateDialog
 from app.flow_layout import FlowLayout
@@ -194,15 +195,6 @@ class MainWindow(QMainWindow):
         self.generate_report_btn.setObjectName("successButton")
         self.generate_report_btn.clicked.connect(self.open_report_dialog)
 
-        self.gdrive_btn = QPushButton("📤 Google Диск")
-        self.gdrive_btn.setObjectName("secondaryButton")
-        self.gdrive_btn.setToolTip("Выгрузить скриншоты активной вкладки на Google Диск")
-        self.gdrive_btn.clicked.connect(self.open_gdrive_dialog)
-
-        tool_layout.addWidget(self.add_tab_btn)
-        tool_layout.addWidget(self.generate_report_btn)
-        tool_layout.addWidget(self.gdrive_btn)
-
         menu_qss = """
             QMenu {
                 background-color: #0b1725;
@@ -220,6 +212,21 @@ class MainWindow(QMainWindow):
                 color: #ffffff;
             }
         """
+
+        self.cloud_btn = QPushButton("📤 Облако ▾")
+        self.cloud_btn.setObjectName("secondaryButton")
+        self.cloud_btn.setToolTip("Выгрузить скриншоты активной вкладки в облако (Google Диск / Яндекс Диск)")
+        self.cloud_menu = QMenu(self)
+        self.cloud_menu.setStyleSheet(menu_qss)
+        gdrive_act = self.cloud_menu.addAction(PROVIDER_LABELS[PROVIDER_GDRIVE])
+        gdrive_act.triggered.connect(lambda: self.open_cloud_dialog(PROVIDER_GDRIVE))
+        yadisk_act = self.cloud_menu.addAction(PROVIDER_LABELS[PROVIDER_YADISK])
+        yadisk_act.triggered.connect(lambda: self.open_cloud_dialog(PROVIDER_YADISK))
+        self.cloud_btn.setMenu(self.cloud_menu)
+
+        tool_layout.addWidget(self.add_tab_btn)
+        tool_layout.addWidget(self.generate_report_btn)
+        tool_layout.addWidget(self.cloud_btn)
 
         # Config Import / Export / Rescan / Reset grouped into Settings dropdown
         self.settings_btn = QPushButton("⚙ Настройки ▾")
@@ -467,27 +474,27 @@ class MainWindow(QMainWindow):
         dlg = ReportPreviewDialog(self.config, tab=active_tab, parent=self)
         dlg.exec()
 
-    def open_gdrive_dialog(self):
+    def open_cloud_dialog(self, provider: str = PROVIDER_GDRIVE):
         current_idx = self.tab_widget.currentIndex()
         if not (0 <= current_idx < len(self.config.tabs)):
             QMessageBox.information(
                 self,
-                "Google Диск",
+                "Облако",
                 "Сначала создайте или выберите вкладку для выгрузки скриншотов."
             )
             return
         active_tab = self.config.tabs[current_idx]
         try:
-            dlg = GoogleDriveUploadDialog(self.config, tab=active_tab, parent=self)
+            dlg = CloudUploadDialog(self.config, tab=active_tab, provider=provider, parent=self)
             dlg.exec()
             self.save_current_config()
             if dlg.links_updated:
-                self.status_bar.showMessage("Ссылки Google Диска привязаны к полям отчёта", 4000)
+                self.status_bar.showMessage("Ссылки облака привязаны к полям отчёта", 4000)
         except Exception as e:
             QMessageBox.warning(
                 self,
-                "Ошибка Google Диска",
-                f"Не удалось открыть окно выгрузки на Google Диск:\n{e}"
+                "Ошибка облачной выгрузки",
+                f"Не удалось открыть окно выгрузки в облако:\n{e}"
             )
 
     def open_about_dialog(self):
