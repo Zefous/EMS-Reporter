@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -176,6 +178,7 @@ class CloudExecuteThread(QThread):
             skipped_count = sum(len(t.plan.already_synced) for t in self.tasks)
             deleted_count = 0
             field_links: Dict[str, str] = {}
+            upload_jobs: List[Any] = []
 
             for t in self.tasks:
                 link = t.subfolder.get("webViewLink") or ""
@@ -190,10 +193,46 @@ class CloudExecuteThread(QThread):
                         done_ops += 1
 
                 for lp in t.plan.to_upload:
-                    self.progress.emit(done_ops, total_ops, f"Загрузка ({t.field.name}): {lp.name}...")
-                    self.client.upload_file(t.subfolder["id"], lp)
-                    uploaded_count += 1
-                    done_ops += 1
+                    upload_jobs.append((t, lp))
+
+            errors: List[str] = []
+            if upload_jobs:
+                max_workers = max(1, int(getattr(self.client, "max_upload_workers", 3)))
+                max_workers = min(max_workers, len(upload_jobs))
+                progress_lock = threading.Lock()
+                failure_by_index: Dict[int, str] = {}
+
+                def _upload_one(idx: int, task: FieldSyncTask, local_file: Path):
+                    err = ""
+                    try:
+                        self.client.upload_file(task.subfolder["id"], local_file)
+                    except Exception as exc:
+                        err = f"{task.field.name}: {local_file.name} — {self.client.format_error(exc)}"
+                    with progress_lock:
+                        nonlocal done_ops, uploaded_count
+                        done_ops += 1
+                        if err:
+                            failure_by_index[idx] = err
+                        else:
+                            uploaded_count += 1
+                        current_done = done_ops
+                    self.progress.emit(
+                        current_done,
+                        total_ops,
+                        f"Загрузка ({task.field.name}): {local_file.name}",
+                    )
+
+                with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="cloud-upload") as executor:
+                    futures = [
+                        executor.submit(_upload_one, idx, task, lp)
+                        for idx, (task, lp) in enumerate(upload_jobs)
+                    ]
+                    for fut in futures:
+                        try:
+                            fut.result()
+                        except Exception:
+                            pass
+                errors = [failure_by_index[i] for i in sorted(failure_by_index)]
 
             self.progress.emit(total_ops, total_ops, "Готово!")
             self.finished_execute.emit(
@@ -201,6 +240,8 @@ class CloudExecuteThread(QThread):
                     "uploaded": uploaded_count,
                     "skipped": skipped_count,
                     "deleted": deleted_count,
+                    "failed": len(errors),
+                    "errors": errors,
                     "field_links": field_links,
                 },
                 "",
@@ -660,6 +701,7 @@ class CloudUploadDialog(QDialog):
         uploaded = summary.get("uploaded", 0)
         skipped = summary.get("skipped", 0)
         deleted = summary.get("deleted", 0)
+        errors = summary.get("errors") or []
         folder_name = (self._last_report_folder or {}).get("name", "")
 
         details = (
@@ -668,10 +710,22 @@ class CloudUploadDialog(QDialog):
             f"Пропущено (уже в облаке): {skipped}\n"
             f"Удалено из облака: {deleted}"
         )
+        if errors:
+            details += f"\nНе удалось загрузить: {len(errors)}"
         if self.auto_bind_chk.isChecked():
             details += "\n\nСсылки на подпапки автоматически привязаны к полям отчёта."
 
-        QMessageBox.information(self, "Выгрузка завершена", details)
+        if errors:
+            max_show = 12
+            shown = "\n".join(f"• {e}" for e in errors[:max_show])
+            extra = f"\n• … и ещё {len(errors) - max_show}" if len(errors) > max_show else ""
+            QMessageBox.warning(
+                self,
+                "Выгрузка завершена с ошибками",
+                details + "\n\nНе удалось загрузить файлы:\n" + shown + extra,
+            )
+        else:
+            QMessageBox.information(self, "Выгрузка завершена", details)
 
     def open_last_folder_in_browser(self):
         if self._last_report_folder and self._last_report_folder.get("webViewLink"):

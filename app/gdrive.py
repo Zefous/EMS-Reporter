@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import mimetypes
+import socket
+import ssl
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +28,9 @@ from app.cloud_common import (
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 REPORT_FOLDER_PROP_KEY = "ems_reporter_type"
 REPORT_FOLDER_PROP_VAL = "report_folder"
+RESUMABLE_UPLOAD_THRESHOLD_BYTES = 5 * 1024 * 1024  # <= 5 MB use single-request multipart upload
+UPLOAD_MAX_ATTEMPTS = 3
+UPLOAD_RETRY_BASE_DELAY = 1.0  # seconds; multiplied by attempt number
 
 
 def get_token_path() -> Path:
@@ -60,42 +68,48 @@ class GoogleDriveClient:
     """Wrapper around Google Drive API v3 for EMS Reporter."""
 
     provider_name = "Google Диск"
+    max_upload_workers = 4
 
     def __init__(self, service: Any = None, token_path: Optional[Path] = None):
         self._service = service
         self.token_path = token_path or get_token_path()
         self._creds = None
+        self._creds_lock = threading.RLock()
+        self._local = threading.local()
 
     def load_credentials(self):
-        """Load and refresh saved OAuth credentials if available."""
+        """Load and refresh saved OAuth credentials if available (thread-safe)."""
         if self._service is not None:
             return None
+        with self._creds_lock:
+            if self._creds is not None:
+                return self._creds
 
-        from google.oauth2.credentials import Credentials
-        from google.auth.transport.requests import Request
+            from google.oauth2.credentials import Credentials
+            from google.auth.transport.requests import Request
 
-        if not self.token_path.is_file():
-            return None
+            if not self.token_path.is_file():
+                return None
 
-        try:
-            raw_bytes = self.token_path.read_bytes()
-            decrypted = unprotect_token(raw_bytes)
-            info = json.loads(decrypted.decode("utf-8"))
-            creds = Credentials.from_authorized_user_info(info, SCOPES)
-        except Exception:
-            return None
-
-        if creds and creds.expired and creds.refresh_token:
             try:
-                creds.refresh(Request())
-                self._save_credentials(creds)
+                raw_bytes = self.token_path.read_bytes()
+                decrypted = unprotect_token(raw_bytes)
+                info = json.loads(decrypted.decode("utf-8"))
+                creds = Credentials.from_authorized_user_info(info, SCOPES)
             except Exception:
                 return None
 
-        if creds and creds.valid:
-            self._creds = creds
-            return creds
-        return None
+            if creds and creds.expired and creds.refresh_token:
+                try:
+                    creds.refresh(Request())
+                    self._save_credentials(creds)
+                except Exception:
+                    return None
+
+            if creds and creds.valid:
+                self._creds = creds
+                return creds
+            return None
 
     def _save_credentials(self, creds) -> None:
         self.token_path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,15 +137,19 @@ class GoogleDriveClient:
 
         flow = InstalledAppFlow.from_client_secrets_file(str(secrets_file), SCOPES)
         creds = flow.run_local_server(port=0)
-        self._creds = creds
-        self._save_credentials(creds)
-        self._service = None
+        with self._creds_lock:
+            self._creds = creds
+            self._save_credentials(creds)
+            self._service = None
+            self._local = threading.local()
         return self.get_user_info()
 
     def logout(self) -> None:
         """Remove saved token and reset service."""
-        self._creds = None
-        self._service = None
+        with self._creds_lock:
+            self._creds = None
+            self._service = None
+            self._local = threading.local()
         if self.token_path.is_file():
             try:
                 self.token_path.unlink()
@@ -142,15 +160,20 @@ class GoogleDriveClient:
     def service(self):
         if self._service is not None:
             return self._service
+        # Each worker thread gets its own service object (httplib2 is not thread-safe).
+        svc = getattr(self._local, "service", None)
+        if svc is not None:
+            return svc
         creds = self._creds or self.load_credentials()
         if not creds:
             raise RuntimeError("Не выполнена авторизация в Google Диске.")
         from googleapiclient.discovery import build
         try:
-            self._service = build("drive", "v3", credentials=creds, cache_discovery=False)
+            svc = build("drive", "v3", credentials=creds, cache_discovery=False)
         except Exception:
-            self._service = build("drive", "v3", credentials=creds, cache_discovery=False, static_discovery=False)
-        return self._service
+            svc = build("drive", "v3", credentials=creds, cache_discovery=False, static_discovery=False)
+        self._local.service = svc
+        return svc
 
     def get_user_info(self) -> Optional[Dict[str, str]]:
         """Return authenticated user's displayName and emailAddress."""
@@ -269,10 +292,90 @@ class GoogleDriveClient:
                 break
         return all_files
 
+    @staticmethod
+    def _error_status(exc: Exception) -> int:
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            try:
+                return int(status)
+            except (TypeError, ValueError):
+                pass
+        resp = getattr(exc, "resp", None)
+        if resp is not None:
+            try:
+                val = resp.get("status") if hasattr(resp, "get") else getattr(resp, "status", None)
+                if val is not None:
+                    return int(val)
+            except (TypeError, ValueError):
+                pass
+        return 0
+
+    @classmethod
+    def _retry_after_seconds(cls, exc: Exception) -> Optional[float]:
+        resp = getattr(exc, "resp", None)
+        if resp is None:
+            return None
+        try:
+            val = resp.get("retry-after") if hasattr(resp, "get") else getattr(resp, "retry-after", None)
+            if val is not None:
+                return max(0.0, min(30.0, float(val)))
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    @classmethod
+    def _is_retryable_error(cls, exc: Exception) -> bool:
+        status = cls._error_status(exc)
+        if status == 429 or 500 <= status < 600:
+            return True
+        if isinstance(exc, (TimeoutError, ConnectionError, socket.timeout, ssl.SSLError, http.client.HTTPException)):
+            return True
+        module = (type(exc).__module__ or "").split(".")[0]
+        if module in ("httplib2", "http", "ssl", "socket", "urllib3"):
+            return True
+        if type(exc).__name__ == "TransportError":
+            return True
+        return False
+
+    def _find_uploaded_file(self, parent_id: str, file_path: Path) -> Optional[Dict[str, Any]]:
+        """Return an already uploaded copy (same name + MD5/size) before retrying an ambiguous upload."""
+        try:
+            escaped_name = _escape_query_val(file_path.name)
+            escaped_parent = _escape_query_val(parent_id)
+            q = (
+                f"name = '{escaped_name}' "
+                f"and '{escaped_parent}' in parents "
+                "and mimeType != 'application/vnd.google-apps.folder' "
+                "and trashed = false"
+            )
+            res = self.service.files().list(
+                q=q,
+                spaces="drive",
+                fields="files(id, name, webViewLink, md5Checksum, size)",
+                pageSize=10,
+            ).execute()
+            local_md5 = compute_md5(file_path)
+            local_size = str(file_path.stat().st_size)
+            for f in res.get("files", []):
+                if f.get("md5Checksum") == local_md5:
+                    return f
+                if not f.get("md5Checksum") and str(f.get("size", "")) == local_size:
+                    return f
+        except Exception:
+            return None
+        return None
+
     def upload_file(self, parent_id: str, file_path: Path) -> Dict[str, Any]:
-        """Upload a local file into parent_id on Google Drive."""
+        """Upload a local file into parent_id on Google Drive.
+
+        Files <= 5 MB use a single-request multipart upload; larger files stay resumable.
+        Transient network/5xx/429 errors are retried (with duplicate check for small files).
+        """
         from googleapiclient.http import MediaFileUpload
 
+        file_path = Path(file_path)
+        size = file_path.stat().st_size
+        resumable = size > RESUMABLE_UPLOAD_THRESHOLD_BYTES
         mime_type, _ = mimetypes.guess_type(str(file_path))
         if not mime_type:
             mime_type = "application/octet-stream"
@@ -281,12 +384,29 @@ class GoogleDriveClient:
             "name": file_path.name,
             "parents": [parent_id],
         }
-        media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=True)
-        return self.service.files().create(
-            body=metadata,
-            media_body=media,
-            fields="id, name, webViewLink",
-        ).execute()
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
+            try:
+                media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=resumable)
+                return self.service.files().create(
+                    body=metadata,
+                    media_body=media,
+                    fields="id, name, webViewLink",
+                ).execute()
+            except Exception as e:
+                last_exc = e
+                if attempt >= UPLOAD_MAX_ATTEMPTS or not self._is_retryable_error(e):
+                    raise
+                if not resumable:
+                    existing = self._find_uploaded_file(parent_id, file_path)
+                    if existing:
+                        return existing
+                delay = self._retry_after_seconds(e)
+                if delay is None:
+                    delay = UPLOAD_RETRY_BASE_DELAY * attempt
+                time.sleep(delay)
+        raise last_exc if last_exc else RuntimeError("Не удалось загрузить файл на Google Диск.")
 
     def delete_file(self, file_id: str) -> None:
         """Delete a file from Google Drive."""
