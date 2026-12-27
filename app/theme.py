@@ -289,6 +289,42 @@ QPushButton#secondaryButton:hover {
     border-color: #38bdf8;
 }
 
+/* Split cloud button: primary half (rounded left), arrow half (rounded right) */
+QPushButton#cloudPrimaryButton {
+    background-color: #1b3046;
+    color: #cbd5e1;
+    border: 1px solid #284766;
+    border-top-left-radius: 5px;
+    border-bottom-left-radius: 5px;
+    border-top-right-radius: 0px;
+    border-bottom-right-radius: 0px;
+    padding: 5px 10px;
+}
+
+QPushButton#cloudPrimaryButton:hover {
+    background-color: #244160;
+    color: #f8fafc;
+    border-color: #38bdf8;
+}
+
+QPushButton#cloudArrowButton {
+    background-color: #1b3046;
+    color: #cbd5e1;
+    border: 1px solid #284766;
+    border-left: none;
+    border-top-left-radius: 0px;
+    border-bottom-left-radius: 0px;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+    padding: 5px 0px;
+}
+
+QPushButton#cloudArrowButton:hover {
+    background-color: #244160;
+    color: #f8fafc;
+    border-color: #38bdf8;
+}
+
 QPushButton#dangerButton {
     background-color: #991b1b;
     color: #ffffff;

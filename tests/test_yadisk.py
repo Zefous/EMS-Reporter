@@ -495,6 +495,36 @@ def test_find_yandex_credentials(tmp_path):
     assert find_yandex_credentials(str(custom)) == custom
 
 
+def test_ui_state_cloud_provider(tmp_path):
+    from app.ui_state import (
+        DEFAULT_CLOUD_PROVIDER,
+        load_last_cloud_provider,
+        load_ui_state,
+        save_last_cloud_provider,
+        save_ui_state,
+    )
+
+    state_path = tmp_path / "ui_state.json"
+    assert DEFAULT_CLOUD_PROVIDER == "gdrive"
+    assert load_last_cloud_provider(state_path) == "gdrive"  # missing file -> default
+
+    # Corrupted file and unknown values fall back to default
+    state_path.write_text("{not valid json", encoding="utf-8")
+    assert load_last_cloud_provider(state_path) == "gdrive"
+    state_path.write_text(json.dumps({"last_cloud_provider": "unknown"}), encoding="utf-8")
+    assert load_last_cloud_provider(state_path) == "gdrive"
+
+    # Saving keeps other UI preferences and survives a re-read
+    save_ui_state({"window": "maximized"}, state_path)
+    save_last_cloud_provider("yadisk", state_path)
+    assert load_last_cloud_provider(state_path) == "yadisk"
+    assert load_ui_state(state_path)["window"] == "maximized"
+
+    # Invalid provider falls back to default
+    save_last_cloud_provider("bogus", state_path)
+    assert load_last_cloud_provider(state_path) == "gdrive"
+
+
 # --- DPAPI hardening ---
 
 def test_dpapi_never_stores_plaintext(monkeypatch):

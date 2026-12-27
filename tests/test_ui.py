@@ -641,13 +641,51 @@ def test_yadisk_upload_dialog_ui(qapp):
         qapp.processEvents()
 
 
-def test_cloud_button_menu(qapp):
-    """Main toolbar has a single cloud dropdown with Google and Yandex options."""
+def test_cloud_split_button_and_persistence(qapp, monkeypatch):
+    """Toolbar has a split cloud button: primary opens last cloud, arrow shows dropdown."""
+    import json
+    import app.ui_state as ui_state
+
     with tempfile.TemporaryDirectory() as tmp_dir:
-        window = MainWindow(config_path=str(Path(tmp_dir) / "cloud_cfg.json"))
+        tmp = Path(tmp_dir)
+        state_path = tmp / "ui_state.json"
+        monkeypatch.setattr(ui_state, "get_ui_state_path", lambda: state_path)
+
+        window = MainWindow(config_path=str(tmp / "cloud_cfg.json"))
         window.show()
-        actions = [a.text() for a in window.cloud_btn.menu().actions()]
-        assert actions == ["Google Диск", "Яндекс Диск"]
+        qapp.processEvents()
+
+        # Default: Google Drive, dropdown contains both clouds with icons
+        assert window.cloud_btn.text() == "📤 Google Диск"
+        assert window.cloud_arrow_btn.text() == "▾"
+        actions = [a.text() for a in window.cloud_menu.actions()]
+        assert actions == ["📤 Google Диск", "📤 Яндекс Диск"]
+        assert window.cloud_container.layout().spacing() == 0
+
+        # Selecting Yandex from the dropdown switches the primary button,
+        # saves the choice to ui_state.json and opens the dialog immediately
+        opened = []
+        monkeypatch.setattr(window, "open_cloud_dialog", lambda provider="gdrive": opened.append(provider))
+        window.cloud_menu.actions()[1].trigger()
+        qapp.processEvents()
+        assert opened == ["yadisk"]
+        assert window.cloud_btn.text() == "📤 Яндекс Диск"
+        assert json.loads(state_path.read_text(encoding="utf-8"))["last_cloud_provider"] == "yadisk"
+
+        # Primary button click opens the last selected cloud
+        window.cloud_btn.click()
+        assert opened == ["yadisk", "yadisk"]
+
         window.close()
         window.deleteLater()
+        qapp.processEvents()
+
+        # New window restores the saved provider
+        window2 = MainWindow(config_path=str(tmp / "cloud_cfg2.json"))
+        window2.show()
+        qapp.processEvents()
+        assert window2.current_cloud_provider == "yadisk"
+        assert window2.cloud_btn.text() == "📤 Яндекс Диск"
+        window2.close()
+        window2.deleteLater()
         qapp.processEvents()

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Dict
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QPoint
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -38,6 +38,7 @@ from app.help_dialog import HelpDialog
 from app.export_import_dialogs import ExportDialog, ImportOptionsDialog
 from app.cloud_dialog import CloudUploadDialog
 from app.cloud_common import PROVIDER_GDRIVE, PROVIDER_LABELS, PROVIDER_YADISK
+from app.ui_state import load_last_cloud_provider, save_last_cloud_provider
 from app.updater import CheckUpdateThread, is_newer_version
 from app.update_dialog import UpdateDialog
 from app.flow_layout import FlowLayout
@@ -50,6 +51,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config_manager = ConfigManager(config_path)
         self.config = self.config_manager.load()
+        self.current_cloud_provider = load_last_cloud_provider()
         self.tab_widgets: Dict[str, TabPageWidget] = {}
 
         self.setWindowTitle("EMS Reporter - Majestic GTA V RP")
@@ -184,7 +186,8 @@ class MainWindow(QMainWindow):
         toolbar_outer.setSpacing(8)
 
         left_actions_widget = QWidget()
-        left_actions_widget.setStyleSheet("background: transparent;")
+        left_actions_widget.setObjectName("leftActionsWidget")
+        left_actions_widget.setStyleSheet("#leftActionsWidget { background: transparent; }")
         tool_layout = FlowLayout(left_actions_widget, margin=0, h_spacing=8, v_spacing=6)
 
         self.add_tab_btn = QPushButton("➕ Добавить вкладку")
@@ -213,20 +216,38 @@ class MainWindow(QMainWindow):
             }
         """
 
-        self.cloud_btn = QPushButton("📤 Облако ▾")
-        self.cloud_btn.setObjectName("secondaryButton")
-        self.cloud_btn.setToolTip("Выгрузить скриншоты активной вкладки в облако (Google Диск / Яндекс Диск)")
+        # Split cloud button: primary half opens the last selected cloud,
+        # arrow half shows the dropdown to switch between Google / Yandex.
+        self.cloud_btn = QPushButton()
+        self.cloud_btn.setObjectName("cloudPrimaryButton")
+        self.cloud_btn.clicked.connect(self.on_cloud_primary_clicked)
+
+        self.cloud_arrow_btn = QPushButton("▾")
+        self.cloud_arrow_btn.setObjectName("cloudArrowButton")
+        self.cloud_arrow_btn.setFixedWidth(26)
+        self.cloud_arrow_btn.setToolTip("Выбрать облако (Google Диск / Яндекс Диск)")
+        self.cloud_arrow_btn.clicked.connect(self.show_cloud_menu)
+
         self.cloud_menu = QMenu(self)
         self.cloud_menu.setStyleSheet(menu_qss)
-        gdrive_act = self.cloud_menu.addAction(PROVIDER_LABELS[PROVIDER_GDRIVE])
-        gdrive_act.triggered.connect(lambda: self.open_cloud_dialog(PROVIDER_GDRIVE))
-        yadisk_act = self.cloud_menu.addAction(PROVIDER_LABELS[PROVIDER_YADISK])
-        yadisk_act.triggered.connect(lambda: self.open_cloud_dialog(PROVIDER_YADISK))
-        self.cloud_btn.setMenu(self.cloud_menu)
+        for provider_id in (PROVIDER_GDRIVE, PROVIDER_YADISK):
+            act = self.cloud_menu.addAction(f"📤 {PROVIDER_LABELS[provider_id]}")
+            act.triggered.connect(lambda checked=False, p=provider_id: self.select_cloud_provider(p))
+
+        self.cloud_container = QWidget()
+        self.cloud_container.setObjectName("cloudContainer")
+        self.cloud_container.setStyleSheet("#cloudContainer { background: transparent; }")
+        cloud_layout = QHBoxLayout(self.cloud_container)
+        cloud_layout.setContentsMargins(0, 0, 0, 0)
+        cloud_layout.setSpacing(0)
+        cloud_layout.addWidget(self.cloud_btn)
+        cloud_layout.addWidget(self.cloud_arrow_btn)
+
+        self._refresh_cloud_button()
 
         tool_layout.addWidget(self.add_tab_btn)
         tool_layout.addWidget(self.generate_report_btn)
-        tool_layout.addWidget(self.cloud_btn)
+        tool_layout.addWidget(self.cloud_container)
 
         # Config Import / Export / Rescan / Reset grouped into Settings dropdown
         self.settings_btn = QPushButton("⚙ Настройки ▾")
@@ -473,6 +494,26 @@ class MainWindow(QMainWindow):
         active_tab = self.config.tabs[current_idx] if 0 <= current_idx < len(self.config.tabs) else None
         dlg = ReportPreviewDialog(self.config, tab=active_tab, parent=self)
         dlg.exec()
+
+    def _refresh_cloud_button(self):
+        label = PROVIDER_LABELS.get(self.current_cloud_provider, PROVIDER_LABELS[PROVIDER_GDRIVE])
+        self.cloud_btn.setText(f"📤 {label}")
+        self.cloud_btn.setToolTip(f"Выгрузить скриншоты активной вкладки на {label}")
+
+    def show_cloud_menu(self):
+        pos = self.cloud_arrow_btn.mapToGlobal(QPoint(0, self.cloud_arrow_btn.height()))
+        self.cloud_menu.exec(pos)
+
+    def on_cloud_primary_clicked(self):
+        self.open_cloud_dialog(self.current_cloud_provider)
+
+    def select_cloud_provider(self, provider: str):
+        if provider not in PROVIDER_LABELS:
+            provider = PROVIDER_GDRIVE
+        self.current_cloud_provider = provider
+        self._refresh_cloud_button()
+        save_last_cloud_provider(provider)
+        self.open_cloud_dialog(provider)
 
     def open_cloud_dialog(self, provider: str = PROVIDER_GDRIVE):
         current_idx = self.tab_widget.currentIndex()
