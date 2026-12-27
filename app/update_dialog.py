@@ -207,11 +207,19 @@ class UpdateDialog(QDialog):
             self.accept()
             QApplication.quit()
             sys.exit(0)
-        else:
-            QMessageBox.information(
+        if getattr(sys, "frozen", False):
+            QMessageBox.warning(
                 self,
-                "Обновление загружено",
-                f"Файл обновления успешно скачан:\n{self.downloaded_file}\n\n"
-                "Поскольку программа запущена из исходного кода Python, автоматический перезапуск в .exe не требуется."
+                "Ошибка обновления",
+                f"Не удалось запустить применение обновления.\n\n"
+                f"Файл обновления сохранён:\n{self.downloaded_file}\n\n"
+                "Закройте программу и замените EMS_Reporter.exe вручную.",
             )
-            self.accept()
+            return
+        QMessageBox.information(
+            self,
+            "Обновление загружено",
+            f"Файл обновления успешно скачан:\n{self.downloaded_file}\n\n"
+            "Поскольку программа запущена из исходного кода Python, автоматический перезапуск в .exe не требуется.",
+        )
+        self.accept()

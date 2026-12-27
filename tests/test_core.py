@@ -407,3 +407,31 @@ def test_gdrive_quota_check_and_error_formatting():
 
     auth_msg = format_gdrive_error(RuntimeError("invalid_grant: Token has been expired"))
     assert "сессия google устарела" in auth_msg.lower()
+
+
+def test_update_bat_script_generation(tmp_path):
+    """Updater batch script must be non-empty even in Cyrillic folders and use relative paths."""
+    from app.updater import build_update_bat_content, write_update_bat
+
+    content = build_update_bat_content("EMS_Reporter.update", "EMS_Reporter.exe")
+    content.encode("ascii")  # no absolute folder path (may be Cyrillic) is embedded
+    assert "%~dp0" in content
+    assert 'move /y "EMS_Reporter.update" "EMS_Reporter.exe"' in content
+    assert "ping -n 2 127.0.0.1" in content
+    assert "timeout" not in content
+    assert 'start "" "EMS_Reporter.exe"' in content
+    assert 'del "%~f0"' in content
+
+    # Folder path with Cyrillic characters and spaces (previously produced an empty bat file)
+    bat_dir = tmp_path / "Проверка обновлений" / "v1.2.0"
+    bat_dir.mkdir(parents=True)
+    bat_path = bat_dir / "_apply_update.bat"
+    assert write_update_bat(bat_path, "EMS_Reporter.update", "EMS_Reporter.exe") is True
+    data = bat_path.read_bytes()
+    assert len(data) > 0
+    assert data.decode("ascii") == content
+
+    # Renamed exe with Cyrillic name is encoded with the OEM code page
+    assert write_update_bat(bat_path, "EMS_Reporter.update", "Отчёты.exe") is True
+    assert bat_path.stat().st_size > 0
+    assert "Отчёты.exe".encode("oem") in bat_path.read_bytes()

@@ -183,6 +183,48 @@ class DownloadUpdateThread(QThread):
             self.failed.emit(str(e))
 
 
+def build_update_bat_content(update_name: str, target_name: str) -> str:
+    """Return batch script content that waits for the current exe to exit, replaces it and restarts.
+
+    Only relative paths and %~dp0 are used, so the script contains no absolute paths
+    and works from folders with Cyrillic/non-ASCII characters regardless of code page.
+    """
+    return (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        'set "_PYI_ARCHIVE_FILE="\r\n'
+        'set "_PYI_APPLICATION_HOME_DIR="\r\n'
+        'set "_PYI_PARENT_PROCESS_LEVEL="\r\n'
+        'set "_PYI_SPLASH_IPC="\r\n'
+        'set "_PYI_LINUX_PROCESS_NAME="\r\n'
+        'set "_MEIPASS="\r\n'
+        'set "_MEIPASS2="\r\n'
+        'cd /d "%~dp0"\r\n'
+        ":wait_loop\r\n"
+        f'move /y "{update_name}" "{target_name}" >nul 2>&1\r\n'
+        "if errorlevel 1 (\r\n"
+        "    ping -n 2 127.0.0.1 >nul\r\n"
+        "    goto wait_loop\r\n"
+        ")\r\n"
+        f'start "" "{target_name}"\r\n'
+        'del "%~f0" >nul 2>&1\r\n'
+        "exit /b\r\n"
+    )
+
+
+def write_update_bat(bat_path: Path, update_name: str, target_name: str) -> bool:
+    """Write the updater batch script; returns False if the file could not be written."""
+    content = build_update_bat_content(update_name, target_name)
+    try:
+        # cmd.exe reads batch files in the OEM code page; UTF names (e.g. renamed exe) need it.
+        encoding = "oem" if sys.platform == "win32" else "utf-8"
+        with open(bat_path, "w", encoding=encoding, newline="") as f:
+            f.write(content)
+        return bat_path.is_file() and bat_path.stat().st_size > 0
+    except (OSError, UnicodeError):
+        return False
+
+
 def apply_update_and_restart(update_file: str | Path) -> bool:
     """Seamlessly replace running executable with the updated file preserving original name."""
     update_path = Path(update_file).resolve()
@@ -214,52 +256,18 @@ def apply_update_and_restart(update_file: str | Path) -> bool:
         # boots as a clean, independent parent process and does not try to inherit
         # the deleted temporary directory of the exiting process!
         bat_path = base_dir / "_apply_update.bat"
-        bat_content = (
-            "@echo off\r\n"
-            "setlocal\r\n"
-            "set \"_PYI_ARCHIVE_FILE=\"\r\n"
-            "set \"_PYI_APPLICATION_HOME_DIR=\"\r\n"
-            "set \"_PYI_PARENT_PROCESS_LEVEL=\"\r\n"
-            "set \"_PYI_SPLASH_IPC=\"\r\n"
-            "set \"_PYI_LINUX_PROCESS_NAME=\"\r\n"
-            "set \"_MEIPASS=\"\r\n"
-            "set \"_MEIPASS2=\"\r\n"
-            f'cd /d "{str(base_dir)}"\r\n'
-            ":wait_loop\r\n"
-            "timeout /t 1 /nobreak >nul\r\n"
-            f'move /y "{update_path.name}" "{target_exe.name}" >nul 2>nul\r\n'
-            "if errorlevel 1 goto wait_loop\r\n"
-            f'start "" "{target_exe.name}"\r\n'
-            'del "%~f0" & exit\r\n'
-        )
+        if not write_update_bat(bat_path, update_path.name, target_exe.name):
+            return False
 
         try:
-            with open(bat_path, "w", encoding="ascii") as f:
-                f.write(bat_content)
-        except Exception:
-            pass
-
-        if bat_path.exists():
             subprocess.Popen(
                 ["cmd.exe", "/c", str(bat_path)],
                 cwd=str(base_dir),
                 env=clean_env,
                 creationflags=0x08000000,  # CREATE_NO_WINDOW
             )
-        else:
-            cmd_script = (
-                f'set "_PYI_ARCHIVE_FILE=" & set "_PYI_APPLICATION_HOME_DIR=" & '
-                f'set "_PYI_PARENT_PROCESS_LEVEL=" & set "_MEIPASS=" & set "_MEIPASS2=" & '
-                f':loop & timeout /t 1 /nobreak >nul & '
-                f'move /y "{str(update_path)}" "{str(target_exe)}" >nul 2>nul & '
-                f'if errorlevel 1 (goto loop) else (start "" "{str(target_exe)}")'
-            )
-            subprocess.Popen(
-                f'cmd.exe /c "{cmd_script}"',
-                shell=True,
-                env=clean_env,
-                creationflags=0x08000000,
-            )
+        except OSError:
+            return False
         return True
     else:
         # Linux / Unix replacement
