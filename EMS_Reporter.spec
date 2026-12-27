@@ -17,6 +17,8 @@ if os.path.exists(_py3t_dll):
 datas += collect_data_files('googleapiclient', includes=['discovery_cache/documents/drive.v3.json'])
 if os.path.exists('client_secrets.json'):
     datas.append(('client_secrets.json', '.'))
+if os.path.exists('yadisk_client.json'):
+    datas.append(('yadisk_client.json', '.'))
 
 hiddenimports = [
     'pydantic',

@@ -1,4 +1,4 @@
-"""Google Drive upload and sync dialog for EMS Reporter."""
+"""Cloud upload and sync dialog for EMS Reporter (Google Drive / Yandex Disk)."""
 
 from __future__ import annotations
 
@@ -24,10 +24,13 @@ from PySide6.QtWidgets import (
     QFrame,
     QMessageBox,
     QFileDialog,
+    QInputDialog,
 )
 
+from app.cloud_common import PROVIDER_GDRIVE, PROVIDER_LABELS, PROVIDER_YADISK, plan_sync
+from app.gdrive import GoogleDriveClient, find_client_secrets
 from app.models import DepartmentTab, FieldType, ReportField, ReporterConfig
-from app.gdrive import GoogleDriveClient, SyncPlan, find_client_secrets, plan_sync, format_gdrive_error
+from app.yadisk import YandexDiskClient, find_yandex_credentials
 
 
 @dataclass
@@ -35,31 +38,41 @@ class FieldSyncTask:
     field: ReportField
     local_files: List[Path]
     subfolder: Dict[str, Any]
-    plan: SyncPlan
+    plan: Any
 
 
-class GDriveAuthThread(QThread):
-    """Background thread for OAuth 2.0 browser authentication."""
+class CloudAuthThread(QThread):
+    """Background thread for cloud OAuth authentication."""
     finished_auth = Signal(object, str)  # user_info dict or None, error_msg
 
-    def __init__(self, client: GoogleDriveClient, secrets_path: Optional[str] = None, parent=None):
+    def __init__(
+        self,
+        client: Any,
+        secrets_path: Optional[str] = None,
+        code: Optional[str] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.client = client
         self.secrets_path = secrets_path
+        self.code = code
 
     def run(self):
         try:
-            user_info = self.client.authenticate(self.secrets_path)
+            if self.code is not None:
+                user_info = self.client.exchange_code(self.code)
+            else:
+                user_info = self.client.authenticate(self.secrets_path)
             self.finished_auth.emit(user_info, "")
         except Exception as e:
-            self.finished_auth.emit(None, format_gdrive_error(e))
+            self.finished_auth.emit(None, self.client.format_error(e))
 
 
-class GDriveListFoldersThread(QThread):
-    """Background thread to fetch existing report folders from Google Drive."""
+class CloudListFoldersThread(QThread):
+    """Background thread to fetch existing report folders from the cloud provider."""
     finished_list = Signal(list, str)  # folders list, error_msg
 
-    def __init__(self, client: GoogleDriveClient, parent=None):
+    def __init__(self, client: Any, parent=None):
         super().__init__(parent)
         self.client = client
 
@@ -68,17 +81,17 @@ class GDriveListFoldersThread(QThread):
             folders = self.client.list_report_folders()
             self.finished_list.emit(folders, "")
         except Exception as e:
-            self.finished_list.emit([], format_gdrive_error(e))
+            self.finished_list.emit([], self.client.format_error(e))
 
 
-class GDrivePrepareThread(QThread):
+class CloudPrepareThread(QThread):
     """Background thread to create/open report folder and compute sync plans."""
     progress = Signal(str)
     finished_prepare = Signal(object, list, str)  # report_folder, List[FieldSyncTask], error_msg
 
     def __init__(
         self,
-        client: GoogleDriveClient,
+        client: Any,
         fields: List[ReportField],
         create_new: bool,
         new_folder_name: str,
@@ -94,8 +107,9 @@ class GDrivePrepareThread(QThread):
 
     def run(self):
         try:
+            provider_name = getattr(self.client, "provider_name", "облаке")
             if self.create_new:
-                self.progress.emit("Проверка свободного места на Google Диске...")
+                self.progress.emit(f"Проверка свободного места на {provider_name}...")
                 all_local = [p for f in self.fields for p in f.get_local_image_files()]
                 quota_err = self.client.check_quota_for_files(all_local)
                 if quota_err:
@@ -107,7 +121,7 @@ class GDrivePrepareThread(QThread):
             else:
                 report_folder = self.existing_folder
                 if not report_folder or not report_folder.get("id"):
-                    raise ValueError("Не выбрана существующая папка на Google Диске.")
+                    raise ValueError(f"Не выбрана существующая папка на {provider_name}.")
 
             tasks: List[FieldSyncTask] = []
             for f in self.fields:
@@ -122,7 +136,7 @@ class GDrivePrepareThread(QThread):
                 tasks.append(FieldSyncTask(field=f, local_files=local_files, subfolder=subfolder, plan=sync_plan))
 
             if not self.create_new:
-                self.progress.emit("Проверка свободного места на Google Диске...")
+                self.progress.emit(f"Проверка свободного места на {provider_name}...")
                 new_files = [p for t in tasks for p in t.plan.to_upload]
                 quota_err = self.client.check_quota_for_files(new_files)
                 if quota_err:
@@ -131,17 +145,17 @@ class GDrivePrepareThread(QThread):
 
             self.finished_prepare.emit(report_folder, tasks, "")
         except Exception as e:
-            self.finished_prepare.emit(None, [], format_gdrive_error(e))
+            self.finished_prepare.emit(None, [], self.client.format_error(e))
 
 
-class GDriveExecuteThread(QThread):
+class CloudExecuteThread(QThread):
     """Background thread to delete orphaned files (if confirmed) and upload new files."""
     progress = Signal(int, int, str)  # current, total, status_text
     finished_execute = Signal(dict, str)  # summary dict, error_msg
 
     def __init__(
         self,
-        client: GoogleDriveClient,
+        client: Any,
         tasks: List[FieldSyncTask],
         delete_orphans: bool,
         parent=None,
@@ -164,8 +178,9 @@ class GDriveExecuteThread(QThread):
             field_links: Dict[str, str] = {}
 
             for t in self.tasks:
-                link = t.subfolder.get("webViewLink") or f"https://drive.google.com/drive/folders/{t.subfolder['id']}"
-                field_links[t.field.id] = link
+                link = t.subfolder.get("webViewLink") or ""
+                if link:
+                    field_links[t.field.id] = link
 
                 if self.delete_orphans:
                     for rf in t.plan.orphaned_remote:
@@ -191,34 +206,46 @@ class GDriveExecuteThread(QThread):
                 "",
             )
         except Exception as e:
-            self.finished_execute.emit({}, format_gdrive_error(e))
+            self.finished_execute.emit({}, self.client.format_error(e))
 
 
-class GoogleDriveUploadDialog(QDialog):
-    """Dialog for authenticating with Google Drive and uploading/syncing tab screenshots."""
+class CloudUploadDialog(QDialog):
+    """Dialog for authenticating with a cloud provider and uploading/syncing tab screenshots."""
 
     def __init__(
         self,
         config: ReporterConfig,
         tab: DepartmentTab,
-        client: Optional[GoogleDriveClient] = None,
+        provider: str = PROVIDER_GDRIVE,
+        client: Optional[Any] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.config = config
         self.tab = tab
-        self.client = client or GoogleDriveClient()
+        self.provider = provider if provider in PROVIDER_LABELS else PROVIDER_GDRIVE
+        self.provider_label = PROVIDER_LABELS[self.provider]
+        self.short_label = "Яндекс" if self.provider == PROVIDER_YADISK else "Google"
+        self.credential_filename = (
+            "yadisk_client.json" if self.provider == PROVIDER_YADISK else "client_secrets.json"
+        )
+        if client is not None:
+            self.client = client
+        elif self.provider == PROVIDER_YADISK:
+            self.client = YandexDiskClient()
+        else:
+            self.client = GoogleDriveClient()
         self.custom_secrets_path: Optional[str] = None
         self.links_updated = False
         self._existing_folders: List[Dict[str, Any]] = []
         self._last_report_folder: Optional[Dict[str, Any]] = None
 
-        self._auth_thread: Optional[GDriveAuthThread] = None
-        self._list_thread: Optional[GDriveListFoldersThread] = None
-        self._prepare_thread: Optional[GDrivePrepareThread] = None
-        self._execute_thread: Optional[GDriveExecuteThread] = None
+        self._auth_thread: Optional[CloudAuthThread] = None
+        self._list_thread: Optional[CloudListFoldersThread] = None
+        self._prepare_thread: Optional[CloudPrepareThread] = None
+        self._execute_thread: Optional[CloudExecuteThread] = None
 
-        self.setWindowTitle(f"☁️ Выгрузка на Google Диск — {tab.title}")
+        self.setWindowTitle(f"☁️ Выгрузка на {self.provider_label} — {tab.title}")
         self.setFixedWidth(560)
         self.setup_ui()
         self.refresh_auth_state()
@@ -231,13 +258,20 @@ class GoogleDriveUploadDialog(QDialog):
             and f.folder_path.strip()
         ]
 
+    def _credentials_available(self) -> bool:
+        if self.provider == PROVIDER_YADISK:
+            if hasattr(self.client, "find_credentials"):
+                return self.client.find_credentials() is not None
+            return find_yandex_credentials(self.custom_secrets_path) is not None
+        return find_client_secrets(self.custom_secrets_path) is not None
+
     def setup_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
 
         # Header
-        header = QLabel(f"☁️ Выгрузка скриншотов на Google Диск")
+        header = QLabel(f"☁️ Выгрузка скриншотов на {self.provider_label}")
         header.setStyleSheet("font-size: 15px; font-weight: 700; color: #38bdf8;")
         layout.addWidget(header)
 
@@ -254,10 +288,10 @@ class GoogleDriveUploadDialog(QDialog):
 
         self.secrets_btn = QPushButton("📄 Ключ...")
         self.secrets_btn.setObjectName("secondaryButton")
-        self.secrets_btn.setToolTip("Указать свой файл client_secrets.json (если не встроен)")
+        self.secrets_btn.setToolTip(f"Указать свой файл {self.credential_filename} (если не встроен)")
         self.secrets_btn.clicked.connect(self.pick_client_secrets)
 
-        self.auth_btn = QPushButton("🔑 Войти в Google")
+        self.auth_btn = QPushButton(f"🔑 Войти в {self.short_label}")
         self.auth_btn.setObjectName("primaryButton")
         self.auth_btn.clicked.connect(self.on_auth_clicked)
 
@@ -274,7 +308,7 @@ class GoogleDriveUploadDialog(QDialog):
         f_layout.setContentsMargins(12, 10, 12, 10)
         f_layout.setSpacing(8)
 
-        f_title = QLabel("Целевая папка отчёта на Google Диске:")
+        f_title = QLabel(f"Целевая папка отчёта на {self.provider_label}:")
         f_title.setStyleSheet("font-weight: 600; color: #cbd5e1;")
         f_layout.addWidget(f_title)
 
@@ -288,7 +322,7 @@ class GoogleDriveUploadDialog(QDialog):
 
         default_name = f"{self.tab.title} — {datetime.now().strftime('%d.%m.%Y')}"
         self.new_name_edit = QLineEdit(default_name)
-        self.new_name_edit.setPlaceholderText("Название папки на Google Диске")
+        self.new_name_edit.setPlaceholderText(f"Название папки на {self.provider_label}")
 
         existing_row = QHBoxLayout()
         existing_row.setSpacing(6)
@@ -297,7 +331,7 @@ class GoogleDriveUploadDialog(QDialog):
         self.refresh_folders_btn = QPushButton("🔄")
         self.refresh_folders_btn.setObjectName("iconButton")
         self.refresh_folders_btn.setFixedSize(28, 28)
-        self.refresh_folders_btn.setToolTip("Обновить список папок с Google Диска")
+        self.refresh_folders_btn.setToolTip(f"Обновить список папок с {self.provider_label}")
         self.refresh_folders_btn.setEnabled(False)
         self.refresh_folders_btn.clicked.connect(self.load_existing_folders)
         existing_row.addWidget(self.existing_combo, 1)
@@ -310,8 +344,8 @@ class GoogleDriveUploadDialog(QDialog):
         layout.addWidget(folder_frame)
 
         # 3. Options & Fields Summary
-        self.auto_bind_chk = QCheckBox("Автоматически привязать ссылки Google Диска к полям отчёта")
-        self.auto_bind_chk.setChecked(self.config.auto_bind_gdrive_links)
+        self.auto_bind_chk = QCheckBox(f"Автоматически привязать ссылки {self.provider_label} к полям отчёта")
+        self.auto_bind_chk.setChecked(self.config.auto_bind_cloud_links)
         self.auto_bind_chk.stateChanged.connect(self.on_auto_bind_changed)
         layout.addWidget(self.auto_bind_chk)
 
@@ -361,7 +395,7 @@ class GoogleDriveUploadDialog(QDialog):
         layout.addLayout(btn_row)
 
     def on_auto_bind_changed(self):
-        self.config.auto_bind_gdrive_links = self.auto_bind_chk.isChecked()
+        self.config.auto_bind_cloud_links = self.auto_bind_chk.isChecked()
 
     def on_mode_toggled(self):
         is_new = self.radio_new.isChecked()
@@ -375,7 +409,7 @@ class GoogleDriveUploadDialog(QDialog):
         authed = self.client.is_authenticated()
         if authed:
             info = self.client.get_user_info()
-            email = (info or {}).get("emailAddress") or "Google-аккаунт"
+            email = (info or {}).get("emailAddress") or f"{self.provider_label}-аккаунт"
             self.auth_status_lbl.setText(f"✅ Подключён: {email}")
             self.auth_status_lbl.setStyleSheet("font-size: 12px; color: #34d399; font-weight: 600;")
             self.auth_btn.setText("Выйти")
@@ -383,11 +417,11 @@ class GoogleDriveUploadDialog(QDialog):
             self.secrets_btn.hide()
             self.upload_btn.setEnabled(len(self.get_eligible_fields()) > 0)
         else:
-            self.auth_status_lbl.setText("🔒 Не выполнен вход в Google")
+            self.auth_status_lbl.setText(f"🔒 Не выполнен вход в {self.short_label}")
             self.auth_status_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
-            self.auth_btn.setText("🔑 Войти в Google")
+            self.auth_btn.setText(f"🔑 Войти в {self.short_label}")
             self.auth_btn.setObjectName("primaryButton")
-            self.secrets_btn.setVisible(find_client_secrets(self.custom_secrets_path) is None)
+            self.secrets_btn.setVisible(not self._credentials_available())
             self.upload_btn.setEnabled(False)
         self.auth_btn.style().unpolish(self.auth_btn)
         self.auth_btn.style().polish(self.auth_btn)
@@ -395,12 +429,14 @@ class GoogleDriveUploadDialog(QDialog):
     def pick_client_secrets(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Выберите файл client_secrets.json",
+            f"Выберите файл {self.credential_filename}",
             "",
             "JSON files (*.json);;All files (*.*)",
         )
         if path:
             self.custom_secrets_path = path
+            if self.provider == PROVIDER_YADISK and hasattr(self.client, "set_credentials_path"):
+                self.client.set_credentials_path(path)
             self.refresh_auth_state()
 
     def on_auth_clicked(self):
@@ -409,6 +445,42 @@ class GoogleDriveUploadDialog(QDialog):
             self._existing_folders = []
             self.existing_combo.clear()
             self.refresh_auth_state()
+            return
+
+        if self.provider == PROVIDER_YADISK:
+            if not self._credentials_available():
+                QMessageBox.warning(
+                    self,
+                    "Нет файла yadisk_client.json",
+                    "Для входа в Яндекс необходим файл yadisk_client.json.\n"
+                    "Нажмите «📄 Ключ...» и выберите файл, либо положите его рядом с программой.",
+                )
+                return
+            try:
+                auth_url = self.client.build_auth_url()
+            except Exception as e:
+                QMessageBox.warning(
+                    self,
+                    "Ошибка авторизации",
+                    f"Не удалось начать вход в Яндекс:\n{self.client.format_error(e)}",
+                )
+                return
+            QDesktopServices.openUrl(QUrl(auth_url))
+            code, ok = QInputDialog.getText(
+                self,
+                "Вход в Яндекс",
+                "Откройте страницу авторизации Яндекса в браузере и разрешите доступ.\n"
+                "Скопируйте код подтверждения со страницы и вставьте его сюда:",
+            )
+            if not ok or not (code or "").strip():
+                return
+            self.auth_btn.setEnabled(False)
+            self.auth_status_lbl.setText("⏳ Получение токена Яндекса...")
+            self._auth_thread = CloudAuthThread(
+                self.client, code=code.strip(), parent=self
+            )
+            self._auth_thread.finished_auth.connect(self.on_auth_finished)
+            self._auth_thread.start()
             return
 
         if not find_client_secrets(self.custom_secrets_path):
@@ -422,14 +494,18 @@ class GoogleDriveUploadDialog(QDialog):
 
         self.auth_btn.setEnabled(False)
         self.auth_status_lbl.setText("⏳ Ожидание входа в браузере...")
-        self._auth_thread = GDriveAuthThread(self.client, self.custom_secrets_path, parent=self)
+        self._auth_thread = CloudAuthThread(self.client, secrets_path=self.custom_secrets_path, parent=self)
         self._auth_thread.finished_auth.connect(self.on_auth_finished)
         self._auth_thread.start()
 
     def on_auth_finished(self, user_info, error_msg: str):
         self.auth_btn.setEnabled(True)
         if error_msg:
-            QMessageBox.warning(self, "Ошибка авторизации", f"Не удалось войти в Google:\n{error_msg}")
+            QMessageBox.warning(
+                self,
+                "Ошибка авторизации",
+                f"Не удалось войти в {self.short_label}:\n{error_msg}",
+            )
         self.refresh_auth_state()
         if self.radio_existing.isChecked() and self.client.is_authenticated():
             self.load_existing_folders()
@@ -440,7 +516,7 @@ class GoogleDriveUploadDialog(QDialog):
         self.refresh_folders_btn.setEnabled(False)
         self.existing_combo.clear()
         self.existing_combo.addItem("Загрузка списка папок...", None)
-        self._list_thread = GDriveListFoldersThread(self.client, parent=self)
+        self._list_thread = CloudListFoldersThread(self.client, parent=self)
         self._list_thread.finished_list.connect(self.on_folders_loaded)
         self._list_thread.start()
 
@@ -449,7 +525,7 @@ class GoogleDriveUploadDialog(QDialog):
         self.existing_combo.clear()
         if error_msg:
             self.existing_combo.addItem("Ошибка загрузки папок", None)
-            QMessageBox.warning(self, "Google Диск", f"Не удалось получить список папок:\n{error_msg}")
+            QMessageBox.warning(self, self.provider_label, f"Не удалось получить список папок:\n{error_msg}")
             return
 
         self._existing_folders = folders
@@ -484,7 +560,7 @@ class GoogleDriveUploadDialog(QDialog):
             self.new_name_edit.setFocus()
             return
         if not create_new and not existing_folder:
-            QMessageBox.warning(self, "Внимание", "Выберите существующую папку на Google Диске.")
+            QMessageBox.warning(self, "Внимание", f"Выберите существующую папку на {self.provider_label}.")
             return
 
         self._set_busy(True)
@@ -493,7 +569,7 @@ class GoogleDriveUploadDialog(QDialog):
         self.status_lbl.setText("Подготовка и сверка файлов...")
         self.status_lbl.show()
 
-        self._prepare_thread = GDrivePrepareThread(
+        self._prepare_thread = CloudPrepareThread(
             client=self.client,
             fields=eligible,
             create_new=create_new,
@@ -535,7 +611,7 @@ class GoogleDriveUploadDialog(QDialog):
             msg = (
                 "В локальных папках были удалены следующие файлы, но они остались в облаке:\n\n"
                 + "\n".join(orphan_lines)
-                + "\n\nУдалить эти файлы из Google Диска?"
+                + f"\n\nУдалить эти файлы из {self.provider_label}?"
             )
             reply = QMessageBox.question(
                 self,
@@ -548,7 +624,7 @@ class GoogleDriveUploadDialog(QDialog):
 
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self._execute_thread = GDriveExecuteThread(
+        self._execute_thread = CloudExecuteThread(
             client=self.client,
             tasks=tasks,
             delete_orphans=delete_orphans,

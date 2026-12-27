@@ -546,16 +546,16 @@ def test_numeric_with_folder_card_widget(qapp):
 
 
 def test_gdrive_upload_dialog_ui(qapp):
-    """Verify GoogleDriveUploadDialog UI with mocked GoogleDriveClient."""
+    """Verify CloudUploadDialog UI with mocked GoogleDriveClient."""
     from unittest.mock import MagicMock
     from app.gdrive import GoogleDriveClient
-    from app.gdrive_dialog import GoogleDriveUploadDialog
+    from app.cloud_dialog import CloudUploadDialog
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         p = Path(tmp_dir)
         (p / "shot1.png").write_bytes(b"img1")
 
-        config = ReporterConfig(auto_bind_gdrive_links=True)
+        config = ReporterConfig(auto_bind_cloud_links=True)
         tab = DepartmentTab(
             id="t-gd",
             title="Paramedic (PM)",
@@ -572,9 +572,10 @@ def test_gdrive_upload_dialog_ui(qapp):
         }
         client = GoogleDriveClient(service=mock_service)
 
-        dlg = GoogleDriveUploadDialog(config=config, tab=tab, client=client)
+        dlg = CloudUploadDialog(config=config, tab=tab, client=client)
         dlg.show()
 
+        assert "Google Диск" in dlg.windowTitle()
         assert "medic@example.com" in dlg.auth_status_lbl.text()
         assert len(dlg.get_eligible_fields()) == 2
         assert dlg.auto_bind_chk.isChecked() is True
@@ -583,8 +584,108 @@ def test_gdrive_upload_dialog_ui(qapp):
         assert dlg.upload_btn.isEnabled() is True
 
         dlg.auto_bind_chk.setChecked(False)
-        assert config.auto_bind_gdrive_links is False
+        assert config.auto_bind_cloud_links is False
 
         dlg.close()
         dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_yadisk_upload_dialog_ui(qapp):
+    """Verify CloudUploadDialog UI with YandexDiskClient and mocked transport."""
+    import json
+    import time
+    from app.yadisk import YandexDiskClient
+    from app.cloud_dialog import CloudUploadDialog
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        p = Path(tmp_dir)
+        (p / "shot1.png").write_bytes(b"img1")
+
+        def transport(method, url, *, headers=None, data=None, timeout=60):
+            if url == "https://cloud-api.yandex.net/v1/disk":
+                body = {"user": {"login": "medic-ya", "display_name": "Medic YA"}}
+                return 200, {}, json.dumps(body).encode("utf-8")
+            return 404, {}, b'{"error":"DiskNotFoundError","description":"not found"}'
+
+        client = YandexDiskClient(token_path=p / "tok.dat", transport=transport)
+        client.save_token({
+            "access_token": "tok",
+            "refresh_token": "ref",
+            "expires_at": time.time() + 3600,
+        })
+
+        config = ReporterConfig(auto_bind_cloud_links=True)
+        tab = DepartmentTab(
+            id="t-ya",
+            title="Paramedic (PM)",
+            fields=[
+                ReportField(id="f1", name="ПМП день", field_type=FieldType.FOLDER, folder_path=str(p)),
+                ReportField(id="f2", name="Справки", field_type=FieldType.NUMERIC_WITH_FOLDER, folder_path=str(p), manual_count=1),
+            ],
+        )
+        dlg = CloudUploadDialog(config=config, tab=tab, provider="yadisk", client=client)
+        dlg.show()
+
+        assert "Яндекс Диск" in dlg.windowTitle()
+        assert "Яндекс Диск" in dlg.auto_bind_chk.text()
+        assert "medic-ya" in dlg.auth_status_lbl.text()
+        assert dlg.upload_btn.isEnabled() is True
+        assert dlg.secrets_btn.isVisible() is False
+
+        dlg.auto_bind_chk.setChecked(False)
+        assert config.auto_bind_cloud_links is False
+
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_cloud_split_button_and_persistence(qapp, monkeypatch):
+    """Toolbar has a split cloud button: primary opens last cloud, arrow shows dropdown."""
+    import json
+    import app.ui_state as ui_state
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        state_path = tmp / "ui_state.json"
+        monkeypatch.setattr(ui_state, "get_ui_state_path", lambda: state_path)
+
+        window = MainWindow(config_path=str(tmp / "cloud_cfg.json"))
+        window.show()
+        qapp.processEvents()
+
+        # Default: Google Drive, dropdown contains both clouds with icons
+        assert window.cloud_btn.text() == "📤 Google Диск"
+        assert window.cloud_arrow_btn.text() == "▾"
+        actions = [a.text() for a in window.cloud_menu.actions()]
+        assert actions == ["📤 Google Диск", "📤 Яндекс Диск"]
+        assert window.cloud_container.layout().spacing() == 0
+
+        # Selecting Yandex from the dropdown switches the primary button,
+        # saves the choice to ui_state.json and opens the dialog immediately
+        opened = []
+        monkeypatch.setattr(window, "open_cloud_dialog", lambda provider="gdrive": opened.append(provider))
+        window.cloud_menu.actions()[1].trigger()
+        qapp.processEvents()
+        assert opened == ["yadisk"]
+        assert window.cloud_btn.text() == "📤 Яндекс Диск"
+        assert json.loads(state_path.read_text(encoding="utf-8"))["last_cloud_provider"] == "yadisk"
+
+        # Primary button click opens the last selected cloud
+        window.cloud_btn.click()
+        assert opened == ["yadisk", "yadisk"]
+
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+        # New window restores the saved provider
+        window2 = MainWindow(config_path=str(tmp / "cloud_cfg2.json"))
+        window2.show()
+        qapp.processEvents()
+        assert window2.current_cloud_provider == "yadisk"
+        assert window2.cloud_btn.text() == "📤 Яндекс Диск"
+        window2.close()
+        window2.deleteLater()
         qapp.processEvents()
