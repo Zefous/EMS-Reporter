@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -29,6 +32,8 @@ TOKEN_URL = "https://oauth.yandex.ru/token"
 API_BASE = "https://cloud-api.yandex.net/v1/disk"
 REDIRECT_URI = "https://oauth.yandex.ru/verification_code"
 APP_ROOT = "app:/"
+UPLOAD_MAX_ATTEMPTS = 3
+UPLOAD_RETRY_BASE_DELAY = 1.0  # seconds; multiplied by attempt number
 
 _FORBIDDEN_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _RESERVED_NAMES = {
@@ -44,10 +49,17 @@ Transport = Callable[..., Tuple[int, Dict[str, str], bytes]]
 class YaDiskError(RuntimeError):
     """Yandex Disk API or OAuth error with HTTP status and API error code."""
 
-    def __init__(self, message: str, status: Optional[int] = None, code: str = ""):
+    def __init__(
+        self,
+        message: str,
+        status: Optional[int] = None,
+        code: str = "",
+        retry_after: Optional[float] = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
 
 
 def get_token_path() -> Path:
@@ -118,6 +130,72 @@ def _default_transport(
         raise YaDiskError(f"Ошибка сети при обращении к Яндекс Диску: {e}") from e
 
 
+class _HttpSession:
+    """Per-thread keep-alive HTTPS session based on stdlib http.client (cert verification on)."""
+
+    def __init__(self):
+        self._conns: Dict[Tuple[str, int, int], http.client.HTTPSConnection] = {}
+
+    def _get_conn(self, host: str, port: int, timeout: int) -> http.client.HTTPSConnection:
+        key = (host, port, timeout)
+        conn = self._conns.get(key)
+        if conn is None:
+            conn = http.client.HTTPSConnection(
+                host,
+                port,
+                timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+            self._conns[key] = conn
+        return conn
+
+    def _close(self, key: Tuple[str, int, int]) -> None:
+        conn = self._conns.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        data: Optional[bytes] = None,
+        timeout: int = 60,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        parts = urllib.parse.urlsplit(url)
+        if (parts.scheme or "https").lower() != "https":
+            return _default_transport(method, url, headers=headers, data=data, timeout=timeout)
+        host = parts.hostname or ""
+        port = parts.port or 443
+        path = parts.path or "/"
+        if parts.query:
+            path = f"{path}?{parts.query}"
+        key = (host, port, timeout)
+        last_exc: Optional[Exception] = None
+        attempts = 1 if method.upper() == "POST" else 2
+        for attempt in range(1, attempts + 1):
+            conn = self._get_conn(host, port, timeout)
+            try:
+                conn.request(method, path, body=data, headers=dict(headers or {}))
+                resp = conn.getresponse()
+                body = resp.read()
+                resp_headers = dict(resp.getheaders())
+                status = resp.status
+                if resp.will_close:
+                    self._close(key)
+                return status, resp_headers, body
+            except (http.client.HTTPException, OSError, ssl.SSLError) as e:
+                last_exc = e
+                self._close(key)
+                if attempt >= attempts:
+                    break
+        raise YaDiskError(f"Нет соединения с Яндекс Диском: {last_exc}") from last_exc
+
+
 class YandexDiskClient:
     """Yandex Disk REST API client for EMS Reporter.
 
@@ -126,6 +204,7 @@ class YandexDiskClient:
     """
 
     provider_name = PROVIDER_NAME
+    max_upload_workers = 3
 
     def __init__(
         self,
@@ -135,9 +214,28 @@ class YandexDiskClient:
     ):
         self.token_path = Path(token_path) if token_path else get_token_path()
         self.credentials_path = Path(credentials_path) if credentials_path else None
-        self._transport: Transport = transport or _default_transport
+        self._transport: Optional[Transport] = transport
         self._token: Optional[Dict[str, Any]] = None
         self._credentials: Optional[Dict[str, str]] = None
+        self._token_lock = threading.RLock()
+        self._local = threading.local()
+
+    def _do_transport(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        data: Optional[bytes] = None,
+        timeout: int = 60,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        if self._transport is not None:
+            return self._transport(method, url, headers=headers, data=data, timeout=timeout)
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = _HttpSession()
+            self._local.session = session
+        return session.request(method, url, headers=headers, data=data, timeout=timeout)
 
     # --- Errors / provider interface ---
 
@@ -177,13 +275,14 @@ class YandexDiskClient:
     # --- Token storage (Windows DPAPI, no plaintext fallback) ---
 
     def save_token(self, token: Dict[str, Any]) -> None:
-        self.token_path.parent.mkdir(parents=True, exist_ok=True)
-        raw = json.dumps(token, ensure_ascii=False).encode("utf-8")
-        encrypted = protect_data(raw, TOKEN_ENTROPY)
-        tmp_path = self.token_path.with_name(self.token_path.name + ".tmp")
-        tmp_path.write_bytes(encrypted)
-        os.replace(tmp_path, self.token_path)
-        self._token = token
+        with self._token_lock:
+            self.token_path.parent.mkdir(parents=True, exist_ok=True)
+            raw = json.dumps(token, ensure_ascii=False).encode("utf-8")
+            encrypted = protect_data(raw, TOKEN_ENTROPY)
+            tmp_path = self.token_path.with_name(self.token_path.name + ".tmp")
+            tmp_path.write_bytes(encrypted)
+            os.replace(tmp_path, self.token_path)
+            self._token = token
 
     def _save_token(self, token: Dict[str, Any]) -> None:  # backwards-friendly alias
         self.save_token(token)
@@ -191,37 +290,40 @@ class YandexDiskClient:
     def load_token(self) -> Optional[Dict[str, Any]]:
         if self._token:
             return self._token
-        if not self.token_path.is_file():
-            return None
-        try:
-            raw = self.token_path.read_bytes()
-            decrypted = unprotect_token(raw)
-            token = json.loads(decrypted.decode("utf-8"))
-        except Exception:
-            return None
-        if not isinstance(token, dict) or not token.get("access_token"):
-            return None
-        expires_at = token.get("expires_at")
-        expired = False
-        if expires_at is not None:
-            try:
-                expired = time.time() >= float(expires_at) - 60
-            except (TypeError, ValueError):
-                return None
-        if expired:
-            if not token.get("refresh_token"):
+        with self._token_lock:
+            if self._token:
+                return self._token
+            if not self.token_path.is_file():
                 return None
             try:
-                token = self._refresh_token(token)
-                self.save_token(token)
+                raw = self.token_path.read_bytes()
+                decrypted = unprotect_token(raw)
+                token = json.loads(decrypted.decode("utf-8"))
             except Exception:
                 return None
-        self._token = token
-        return token
+            if not isinstance(token, dict) or not token.get("access_token"):
+                return None
+            expires_at = token.get("expires_at")
+            expired = False
+            if expires_at is not None:
+                try:
+                    expired = time.time() >= float(expires_at) - 60
+                except (TypeError, ValueError):
+                    return None
+            if expired:
+                if not token.get("refresh_token"):
+                    return None
+                try:
+                    token = self._refresh_token(token)
+                    self.save_token(token)
+                except Exception:
+                    return None
+            self._token = token
+            return token
 
     def _token_request(self, form: Dict[str, str]) -> Dict[str, Any]:
         data = urllib.parse.urlencode(form).encode("utf-8")
-        status, _headers, body = self._transport(
+        status, _headers, body = self._do_transport(
             "POST",
             TOKEN_URL,
             headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
@@ -307,7 +409,8 @@ class YandexDiskClient:
         return self.load_token() is not None
 
     def logout(self) -> None:
-        self._token = None
+        with self._token_lock:
+            self._token = None
         if self.token_path.is_file():
             try:
                 self.token_path.unlink()
@@ -353,15 +456,23 @@ class YandexDiskClient:
         if headers:
             req_headers.update(headers)
 
-        status, resp_headers, body = self._transport(method, url, headers=req_headers, data=data, timeout=timeout)
+        status, resp_headers, body = self._do_transport(method, url, headers=req_headers, data=data, timeout=timeout)
 
         if status == 401 and use_auth and retry_auth and token and token.get("refresh_token"):
-            try:
-                refreshed = self._refresh_token(token)
-                self.save_token(refreshed)
-            except Exception:
-                pass
-            else:
+            refreshed = False
+            with self._token_lock:
+                current = self._token or token
+                if current.get("access_token") != token.get("access_token"):
+                    # Another worker thread already refreshed the token.
+                    refreshed = True
+                else:
+                    try:
+                        new_token = self._refresh_token(token)
+                        self.save_token(new_token)
+                        refreshed = True
+                    except Exception:
+                        pass
+            if refreshed:
                 return self._api_request(
                     method,
                     path_or_url,
@@ -375,7 +486,7 @@ class YandexDiskClient:
         return status, resp_headers, body
 
     @staticmethod
-    def _error_from_response(status: int, body: bytes) -> YaDiskError:
+    def _error_from_response(status: int, body: bytes, headers: Optional[Dict[str, str]] = None) -> YaDiskError:
         code = ""
         description = ""
         try:
@@ -385,7 +496,15 @@ class YandexDiskClient:
                 description = str(payload.get("description") or payload.get("message") or "")
         except Exception:
             description = body.decode("utf-8", "replace")[:300]
-        return YaDiskError(description or f"HTTP {status}", status=status, code=code)
+        retry_after: Optional[float] = None
+        if headers:
+            try:
+                raw_ra = headers.get("Retry-After") or headers.get("retry-after")
+                if raw_ra is not None:
+                    retry_after = max(0.0, min(30.0, float(raw_ra)))
+            except (TypeError, ValueError):
+                retry_after = None
+        return YaDiskError(description or f"HTTP {status}", status=status, code=code, retry_after=retry_after)
 
     def _json_request(
         self,
@@ -398,12 +517,12 @@ class YandexDiskClient:
         use_auth: bool = True,
         timeout: int = 60,
     ) -> Dict[str, Any]:
-        status, _h, body = self._api_request(
+        status, resp_headers, body = self._api_request(
             method, path_or_url, params=params, data=data, headers=headers,
             use_auth=use_auth, timeout=timeout,
         )
         if status >= 400:
-            raise self._error_from_response(status, body)
+            raise self._error_from_response(status, body, resp_headers)
         if not body:
             return {}
         try:
@@ -546,32 +665,52 @@ class YandexDiskClient:
             })
         return files
 
+    @staticmethod
+    def _is_retryable_error(exc: Exception) -> bool:
+        if isinstance(exc, YaDiskError):
+            if exc.status is None:
+                return True  # connection errors from transport
+            return exc.status == 429 or 500 <= exc.status < 600
+        return False
+
     def upload_file(self, parent_id: str, file_path: Path) -> Dict[str, Any]:
-        """Upload a local file into parent_id on Yandex Disk."""
+        """Upload a local file into parent_id on Yandex Disk (with retries on transient errors)."""
         file_path = Path(file_path)
         safe_name = sanitize_yadisk_name(file_path.name, "file", max_len=255)
         dest = self._join(parent_id, safe_name)
-        upload = self._json_request(
-            "GET",
-            "/resources/upload",
-            params={"path": dest, "overwrite": "true"},
-        )
-        href = upload.get("href")
-        if not href:
-            raise YaDiskError("Яндекс Диск не вернул ссылку для загрузки файла.")
-        method = str(upload.get("method") or "PUT").upper()
         data = file_path.read_bytes()
-        status, _h, body = self._api_request(
-            method,
-            href,
-            data=data,
-            headers={"Content-Type": "application/octet-stream"},
-            use_auth=False,
-            timeout=120,
-        )
-        if status >= 400:
-            raise self._error_from_response(status, body)
-        return {"id": dest, "name": safe_name}
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
+            try:
+                upload = self._json_request(
+                    "GET",
+                    "/resources/upload",
+                    params={"path": dest, "overwrite": "true"},
+                )
+                href = upload.get("href")
+                if not href:
+                    raise YaDiskError("Яндекс Диск не вернул ссылку для загрузки файла.")
+                method = str(upload.get("method") or "PUT").upper()
+                status, resp_headers, body = self._api_request(
+                    method,
+                    href,
+                    data=data,
+                    headers={"Content-Type": "application/octet-stream"},
+                    use_auth=False,
+                    timeout=120,
+                )
+                if status >= 400:
+                    raise self._error_from_response(status, body, resp_headers)
+                return {"id": dest, "name": safe_name}
+            except Exception as e:
+                last_exc = e
+                if attempt >= UPLOAD_MAX_ATTEMPTS or not self._is_retryable_error(e):
+                    raise
+                delay = getattr(e, "retry_after", None)
+                if delay is None:
+                    delay = UPLOAD_RETRY_BASE_DELAY * attempt
+                time.sleep(delay)
+        raise last_exc if last_exc else YaDiskError("Не удалось загрузить файл на Яндекс Диск.")
 
     def delete_file(self, file_id: str) -> None:
         """Permanently delete a file from Yandex Disk."""

@@ -525,6 +525,119 @@ def test_ui_state_cloud_provider(tmp_path):
     assert load_last_cloud_provider(state_path) == "gdrive"
 
 
+# --- Upload speed/reliability (keep-alive, retries) ---
+
+def test_yadisk_http_session_keep_alive_reuses_connection(monkeypatch):
+    import app.yadisk as yadisk
+
+    created = []
+
+    class FakeResp:
+        status = 200
+        will_close = False
+
+        def read(self):
+            return b"{}"
+
+        def getheaders(self):
+            return [("Content-Type", "application/json")]
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.host = host
+            self.requests = 0
+            created.append(self)
+
+        def request(self, method, path, body=None, headers=None):
+            self.requests += 1
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(yadisk.http.client, "HTTPSConnection", FakeConn)
+    session = yadisk._HttpSession()
+    assert session.request("GET", "https://cloud-api.yandex.net/v1/disk")[0] == 200
+    assert session.request("GET", "https://cloud-api.yandex.net/v1/disk/resources")[0] == 200
+    assert len(created) == 1
+    assert created[0].requests == 2
+
+
+def _yandex_upload_client(tmp_path, transport):
+    creds_path = tmp_path / "yadisk_client.json"
+    creds_path.write_text(
+        json.dumps({"client_id": "test-client-id", "client_secret": "test-secret"}),
+        encoding="utf-8",
+    )
+    client = YandexDiskClient(
+        token_path=tmp_path / "tok.dat",
+        credentials_path=creds_path,
+        transport=transport,
+    )
+    client.save_token({"access_token": "ya-access-1", "refresh_token": "r", "expires_at": time.time() + 3600})
+    client._token = None
+    return client
+
+
+def test_yadisk_upload_retries_transient_error(tmp_path, monkeypatch):
+    import app.yadisk as yadisk
+
+    sleeps = []
+    monkeypatch.setattr(yadisk.time, "sleep", lambda s: sleeps.append(s))
+    base = FakeYandexTransport()
+    base.valid_tokens.add("ya-access-1")
+    base.dirs.add("app:/Отчёт/Поле")
+    upload_calls = {"n": 0}
+
+    def flaky(method, url, *, headers=None, data=None, timeout=60):
+        if url.startswith(UPLOADER_PREFIX):
+            upload_calls["n"] += 1
+            if upload_calls["n"] == 1:
+                return 503, {"Retry-After": "2"}, b'{"error":"ServiceUnavailable","description":"try later"}'
+        return base(method, url, headers=headers, data=data, timeout=timeout)
+
+    client = _yandex_upload_client(tmp_path, flaky)
+    f = tmp_path / "shot.png"
+    f.write_bytes(b"data")
+
+    res = client.upload_file("app:/Отчёт/Поле", f)
+
+    assert res["id"] == "app:/Отчёт/Поле/shot.png"
+    assert upload_calls["n"] == 2
+    assert sleeps == [2.0]
+    assert "app:/Отчёт/Поле/shot.png" in base.files
+
+
+def test_yadisk_upload_retries_exhausted(tmp_path, monkeypatch):
+    import app.yadisk as yadisk
+
+    sleeps = []
+    monkeypatch.setattr(yadisk.time, "sleep", lambda s: sleeps.append(s))
+    base = FakeYandexTransport()
+    base.valid_tokens.add("ya-access-1")
+    base.dirs.add("app:/Отчёт/Поле")
+    upload_calls = {"n": 0}
+
+    def always_503(method, url, *, headers=None, data=None, timeout=60):
+        if url.startswith(UPLOADER_PREFIX):
+            upload_calls["n"] += 1
+            return 503, {}, b'{"error":"ServiceUnavailable","description":"down"}'
+        return base(method, url, headers=headers, data=data, timeout=timeout)
+
+    client = _yandex_upload_client(tmp_path, always_503)
+    f = tmp_path / "shot.png"
+    f.write_bytes(b"data")
+
+    with pytest.raises(yadisk.YaDiskError) as exc_info:
+        client.upload_file("app:/Отчёт/Поле", f)
+
+    assert exc_info.value.status == 503
+    assert upload_calls["n"] == 3
+    assert sleeps == [1.0, 2.0]
+
+
 # --- DPAPI hardening ---
 
 def test_dpapi_never_stores_plaintext(monkeypatch):
