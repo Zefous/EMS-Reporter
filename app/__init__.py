@@ -1,3 +1,3 @@
 """EMS Reporter Package - Majestic GTA V RP Medical Reports."""
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
