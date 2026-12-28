@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from app.cloud_common import get_app_data_dir
 from app.models import ReporterConfig, DepartmentTab, ReportField, FieldType
 from app.templates import create_default_config
 
@@ -16,12 +15,8 @@ DEFAULT_CONFIG_FILENAME = "ems_config.json"
 
 
 def get_default_config_path() -> Path:
-    """Get path to ems_config.json (next to executable when frozen, or cwd)."""
-    if getattr(sys, "frozen", False):
-        base = Path(sys.executable).resolve().parent
-    else:
-        base = Path.cwd()
-    return (base / DEFAULT_CONFIG_FILENAME).resolve()
+    """Return default config path in the user data folder (%LOCALAPPDATA%\\EMS_Reporter)."""
+    return get_app_data_dir() / DEFAULT_CONFIG_FILENAME
 
 
 class ConfigManager:

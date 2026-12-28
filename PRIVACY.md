@@ -1,6 +1,6 @@
 # Privacy Policy / Политика конфиденциальности — EMS Reporter
 
-**Last updated / Дата обновления:** 2026-12-26
+**Last updated / Дата обновления:** 2026-12-28
 
 ## English
 
@@ -20,7 +20,7 @@ When you choose to sign in with **Yandex Disk**, EMS Reporter requests only:
 - **Local storage only:** Your OAuth access/refresh token is stored exclusively on your local computer, encrypted via Windows DPAPI (`%LOCALAPPDATA%\EMS_Reporter\gdrive_token.dat` for Google and `%LOCALAPPDATA%\EMS_Reporter\yadisk_token.dat` for Yandex). Tokens are never transmitted to the developer or any third-party servers.
 - **No analytics or tracking:** EMS Reporter does not collect telemetry, analytics, or personal data.
 - **Direct communication:** All cloud API requests go directly from your computer to Google or Yandex servers over HTTPS.
-- **Report settings** (`ems_config.json`) and screenshots are stored locally on your computer. Uploaded folders are published by link ("anyone with the link can view") so they can be attached to reports; you can revoke access or delete the folder in your cloud account at any time.
+- **Report settings** (`%LOCALAPPDATA%\EMS_Reporter\ems_config.json`) and screenshots are stored locally on your computer. Uploaded folders are published by link ("anyone with the link can view") so they can be attached to reports; you can revoke access or delete the folder in your cloud account at any time.
 
 ### 3. Revoking Access
 You can sign out inside the application at any time (this deletes the locally stored token), or revoke access in your account settings:
@@ -50,7 +50,7 @@ Repository: https://github.com/Zefous/EMS-Reporter
 - **Только локальное хранение:** токен авторизации сохраняется исключительно на вашем компьютере в зашифрованном виде через Windows DPAPI (`%LOCALAPPDATA%\EMS_Reporter\gdrive_token.dat` для Google и `%LOCALAPPDATA%\EMS_Reporter\yadisk_token.dat` для Яндекса) и никогда не отправляется разработчику или третьим лицам.
 - **Без телеметрии:** программа не собирает статистику, аналитику или персональные данные.
 - **Прямое соединение:** все запросы к API Google Диска и Яндекс Диска идут напрямую с вашего компьютера на серверы Google или Яндекса по HTTPS.
-- **Настройки отчётов** (`ems_config.json`) и скриншоты хранятся локально на вашем компьютере. Загруженные папки публикуются по ссылке («у кого есть ссылка — может просматривать»), чтобы их можно было прикрепить к отчёту; доступ можно в любой момент отозвать или удалить папку в облачном аккаунте.
+- **Настройки отчётов** (`%LOCALAPPDATA%\EMS_Reporter\ems_config.json`) и скриншоты хранятся локально на вашем компьютере. Загруженные папки публикуются по ссылке («у кого есть ссылка — может просматривать»), чтобы их можно было прикрепить к отчёту; доступ можно в любой момент отозвать или удалить папку в облачном аккаунте.
 
 ### 3. Отзыв доступа
 Вы можете выйти из аккаунта в окне программы в любой момент (это удаляет локально сохранённый токен) или отозвать доступ в настройках аккаунта:

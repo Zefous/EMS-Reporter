@@ -181,6 +181,31 @@ def test_config_save_load_and_export():
         assert len(imported.tabs) == 1
 
 
+def test_default_config_path_uses_localappdata(monkeypatch, tmp_path):
+    """Default config lives in %LOCALAPPDATA%\\EMS_Reporter\\ems_config.json; no legacy fallback."""
+    from app.storage import get_default_config_path
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    expected = tmp_path / "EMS_Reporter" / "ems_config.json"
+    assert get_default_config_path() == expected
+
+    mgr = ConfigManager()
+    assert mgr.filepath == expected
+    cfg = mgr.load()
+    assert expected.is_file()
+    assert cfg.tabs == []
+
+    # Even if a legacy ems_config.json exists in the working directory, it is ignored
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "ems_config.json").write_text(
+        '{"player_name": "Old", "tabs": []}', encoding="utf-8"
+    )
+    monkeypatch.chdir(legacy_dir)
+    assert get_default_config_path() == expected
+    assert mgr.load().player_name == ""
+
+
 def test_zero_points_returns_dash():
     """Verify that if a field has 0 points, report entry is '-'."""
     f_num = ReportField(
